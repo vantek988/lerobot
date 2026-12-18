@@ -44,6 +44,33 @@ class ThreadSafeRobot:
         self._observation_time: float | None = None
         self._hardware_failure: str | None = None
 
+    @property
+    def _robot_model(self) -> str:
+        """Resolve concrete SO follower model from configuration."""
+        config = getattr(self._robot, "config", None)
+        configured_type = getattr(config, "type", None)
+
+        if isinstance(configured_type, str) and configured_type:
+            return configured_type
+
+        return getattr(self._robot, "robot_type", "") or ""
+
+    @property
+    def _is_so_follower(self) -> bool:
+        """Identify SO followers, including generic SOFollower instances."""
+        model = self._robot_model
+        generic_type = getattr(self._robot, "robot_type", None)
+
+        return (
+            model in {"so100_follower", "so101_follower"}
+            or generic_type == "so_follower"
+            or (
+                isinstance(model, str)
+                and model.startswith("so")
+                and model.endswith("_follower")
+            )
+        )
+
     # -- Lock-protected I/O --------------------------------------------------
 
     def get_observation(self) -> dict[str, Any]:
@@ -57,6 +84,63 @@ class ThreadSafeRobot:
             }
             self._observation_time = sampled_at
             return observation
+
+
+    @property
+    def motor_names(self) -> tuple[str, ...]:
+        """Return immutable motor names without exposing the motor bus."""
+        bus = getattr(self._robot, "bus", None)
+
+        if bus is None:
+            return ()
+
+        motors = getattr(bus, "motors", None)
+
+        if motors is None:
+            return ()
+
+        return tuple(motors.keys())
+
+    def read_motor_currents(self) -> dict[str, float]:
+        """Read motor currents under the shared hardware I/O lock."""
+        with self._lock:
+            if self._hardware_failure is not None:
+                raise RuntimeError(
+                    f"Hardware failure latched: {self._hardware_failure}"
+                )
+
+            try:
+                bus = getattr(self._robot, "bus", None)
+
+                if bus is None:
+                    raise RuntimeError("Robot motor bus unavailable")
+
+                raw = bus.sync_read("Present_Current")
+
+                result = {}
+
+                for name in bus.motors:
+                    if name not in raw:
+                        raise RuntimeError(
+                            f"Missing motor current feedback: {name}"
+                        )
+
+                    value = float(raw[name])
+
+                    if not math.isfinite(value):
+                        raise RuntimeError(
+                            f"Non-finite motor current: {name}"
+                        )
+
+                    result[name] = value
+
+                return result
+
+            except Exception as exc:
+                self._record_hardware_failure(
+                    "read_motor_currents", exc
+                )
+                raise
 
     @property
     def observation_time(self) -> float | None:
@@ -73,8 +157,13 @@ class ThreadSafeRobot:
 
         robot = self._robot
 
-        if getattr(robot, "robot_type", None) not in {"so100_follower", "so101_follower"}:
+        if not self._is_so_follower:
             return
+
+        if self._robot_model not in {"so100_follower", "so101_follower"}:
+            raise RuntimeError(
+                f"Unsupported SO follower model: {self._robot_model}"
+            )
 
         config = getattr(robot, "config", None)
 
@@ -123,7 +212,7 @@ class ThreadSafeRobot:
         # SO101_UNIFIED_DISPATCH_GATE_V1
         from lerobot.rollout.hardware_gate import send_action_checked_with_approval
 
-        if getattr(self._robot, "robot_type", None) in {"so100_follower", "so101_follower"}:
+        if self._is_so_follower:
             # Authorization is checked before entering checked dispatch.
             return send_action_checked_with_approval(
                 self, action
@@ -192,7 +281,7 @@ class ThreadSafeRobot:
         """
         from os import environ
         with self._lock:
-            if getattr(self._robot, "robot_type", None) in {"so100_follower", "so101_follower"} and environ.get("SO101_HARDWARE_APPROVED") != "1":
+            if self._is_so_follower and environ.get("SO101_HARDWARE_APPROVED") != "1":
                 raise RuntimeError("SO101 safety gate: hardware dispatch disabled")
             if self._hardware_failure is not None:
                 raise RuntimeError(f"Hardware failure latched: {self._hardware_failure}")
@@ -200,9 +289,7 @@ class ThreadSafeRobot:
             if not self._position_hold_enabled:
                 raise RuntimeError("Local hold was not configured for this robot")
 
-            if getattr(self._robot, "robot_type", None) in {
-                "so100_follower", "so101_follower"
-            }:
+            if self._is_so_follower:
                 self._check_gripper_feedback_locked()
 
             gripper_guard = getattr(self, "_gripper_safety_guard", None)
@@ -240,10 +327,12 @@ class ThreadSafeRobot:
 
         robot = self._robot
 
-        if getattr(robot, "robot_type", None) not in {
+        if self._robot_model not in {
             "so100_follower", "so101_follower"
         }:
-            raise RuntimeError("Checked dispatch supports SO101 follower only")
+            raise RuntimeError(
+                f"Checked dispatch does not support model: {self._robot_model}"
+            )
 
         if not hasattr(robot, "bus"):
             raise RuntimeError("Robot motor bus unavailable")
@@ -278,6 +367,15 @@ class ThreadSafeRobot:
             }
 
             feedback = parse_sts3215_feedback(raw_feedback)
+
+            # B421: unknown nonzero hardware status is
+            # unsafe until its bit semantics are verified.
+            if feedback.status_raw != 0:
+                raise ValueError(
+                    "Nonzero gripper hardware status: "
+                    f"0x{feedback.status_raw:02X}"
+                )
+
 
             status = GripperStatus(
                 load=feedback.load_value,
@@ -370,3 +468,33 @@ class ThreadSafeRobot:
     def inner(self) -> Robot:
         """Access the underlying robot (e.g. for connect/disconnect)."""
         return self._robot
+
+    @property
+    def config(self):
+        return self._robot.config
+
+    @property
+    def calibration(self):
+        return self._robot.calibration
+
+    @property
+    def bus(self):
+        return self._robot.bus
+
+    def connect(self, *args, **kwargs):
+        """Serialize robot connection with all other hardware I/O."""
+        with self._lock:
+            try:
+                return self._robot.connect(*args, **kwargs)
+            except Exception as exc:
+                self._record_hardware_failure("connect", exc)
+                raise
+
+    def disconnect(self, *args, **kwargs):
+        """Serialize robot disconnection; always allow cleanup attempts."""
+        with self._lock:
+            try:
+                return self._robot.disconnect(*args, **kwargs)
+            except Exception as exc:
+                self._record_hardware_failure("disconnect", exc)
+                raise

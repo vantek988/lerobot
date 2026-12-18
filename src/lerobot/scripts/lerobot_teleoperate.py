@@ -129,7 +129,7 @@ from lerobot.utils.visualization_utils import (
     log_visualization_data,
     shutdown_visualization,
 )
-from lerobot.rollout.hardware_gate import send_action_checked_with_approval
+from lerobot.rollout.robot_wrapper import ThreadSafeRobot
 
 
 @dataclass
@@ -217,7 +217,7 @@ def teleop_loop(
 
             with timer.section("send"):
                 # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
-                _ = send_action_checked_with_approval(robot, robot_action_to_send)
+                _ = robot.send_action(robot_action_to_send)
 
             if display_data:
                 with timer.section("telemetry"):
@@ -266,15 +266,16 @@ def teleoperate(cfg: TeleoperateConfig):
 
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
+    safe_robot = ThreadSafeRobot(robot)
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
-    teleop.connect()
-    robot.connect()
-
     try:
+        teleop.connect()
+        safe_robot.connect()
+
         teleop_loop(
             teleop=teleop,
-            robot=robot,
+            robot=safe_robot,
             fps=cfg.fps,
             display_data=cfg.display_data,
             display_mode=cfg.display_mode,
@@ -289,8 +290,15 @@ def teleoperate(cfg: TeleoperateConfig):
     finally:
         if cfg.display_data:
             shutdown_visualization(cfg.display_mode)
-        teleop.disconnect()
-        robot.disconnect()
+        try:
+            if (
+                safe_robot.is_connected
+                or safe_robot.robot_type in {"so100_follower", "so101_follower"}
+            ):
+                safe_robot.disconnect()
+        finally:
+            if teleop.is_connected:
+                teleop.disconnect()
 
 
 def main():

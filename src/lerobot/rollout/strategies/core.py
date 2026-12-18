@@ -287,7 +287,7 @@ class RolloutStrategy(abc.ABC):
                         logger.exception("Fault hold failed; skipping further shutdown movement")
                 self._engine.stop()
         finally:
-            robot = wrapper.inner
+            robot = wrapper
             try:
                 if robot.is_connected:
                     try:
@@ -312,7 +312,7 @@ class RolloutStrategy(abc.ABC):
                             "a prior hold command does not guarantee pose retention after disconnect",
                             torque_setting,
                         )
-                        robot.disconnect()
+                        wrapper.disconnect()
             finally:
                 teleop = hw.teleop
                 if teleop is not None and teleop.is_connected:
