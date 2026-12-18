@@ -76,7 +76,7 @@ from lerobot.utils.utils import (
     init_logging,
     log_say,
 )
-from lerobot.rollout.hardware_gate import send_action_checked_with_approval
+from lerobot.rollout.robot_wrapper import ThreadSafeRobot
 
 
 @dataclass
@@ -107,11 +107,11 @@ def replay(cfg: ReplayConfig):
     robot_action_processor = make_default_robot_action_processor()
 
     robot = make_robot_from_config(cfg.robot)
+    safe_robot = ThreadSafeRobot(robot)
     dataset = LeRobotDataset(cfg.dataset.repo_id, root=cfg.dataset.root, episodes=[cfg.dataset.episode])
 
     actions = dataset.select_columns(ACTION)
 
-    robot.connect()
 
     # Replay must hit the dataset's own frame rate, or the trajectory plays back at the
     # wrong speed.  It writes nothing, so a missed deadline is a control-stability
@@ -119,6 +119,7 @@ def replay(cfg: ReplayConfig):
     timer = CycleTimer(dataset.fps, records_data=False)
 
     try:
+        safe_robot.connect()
         log_say("Replaying episode", cfg.play_sounds, blocking=True)
         for idx in range(dataset.num_frames):
             timer.tick()
@@ -130,16 +131,20 @@ def replay(cfg: ReplayConfig):
                     action[name] = action_array[i]
 
             with timer.section("observe"):
-                robot_obs = robot.get_observation()
+                robot_obs = safe_robot.get_observation()
 
             with timer.section("send"):
                 processed_action = robot_action_processor((action, robot_obs))
-                _ = send_action_checked_with_approval(robot, processed_action)
+                _ = safe_robot.send_action(processed_action)
 
             timer.wait()
     finally:
         timer.log_run_summary()
-        robot.disconnect()
+        if (
+            safe_robot.is_connected
+            or safe_robot.robot_type in {"so100_follower", "so101_follower"}
+        ):
+            safe_robot.disconnect()
 
 
 def main():

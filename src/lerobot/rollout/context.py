@@ -316,14 +316,36 @@ def _resolve_robot_processors(
     return ProcessorContext(teleop_action, robot_action, robot_observation)
 
 
-def _disconnect_setup_hardware(robot: Robot, teleop: Teleoperator | None) -> None:
-    """Release each connected device without masking the original setup failure."""
-    for name, resource in (("teleoperator", teleop), ("robot", robot)):
+def _disconnect_setup_hardware(
+    wrapper: ThreadSafeRobot, teleop: Teleoperator | None
+) -> None:
+    """Release setup devices through the shared robot I/O wrapper."""
+    for name, resource in (("teleoperator", teleop), ("robot", wrapper)):
         try:
-            if resource is not None and resource.is_connected:
+            if resource is None:
+                continue
+
+            # SO100/SO101 disconnect is explicitly idempotent:
+            # it checks each camera thread and motor-bus state independently.
+            # Retry cleanup even when aggregate is_connected is False.
+            robot_kind = getattr(
+                getattr(resource, "config", None),
+                "type",
+                getattr(resource, "robot_type", None),
+            )
+
+            if (
+                name == "robot"
+                and robot_kind in {"so100_follower", "so101_follower"}
+            ):
                 resource.disconnect()
+            elif resource.is_connected:
+                resource.disconnect()
+
         except Exception:
-            logger.exception("Could not close %s after rollout setup failed", name)
+            logger.exception(
+                "Could not close %s after rollout setup failed", name
+            )
 
 
 def _prepare_rollout_devices(
@@ -342,11 +364,10 @@ def _prepare_rollout_devices(
 
 def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | None) -> HardwareContext:
     """Connect prepared devices and capture the robot's initial position."""
-    robot = wrapper.inner
     try:
         logger.info("Connecting robot (%s)...", wrapper.robot_type)
-        robot.connect()
-        logger.info("Robot connected: %s", robot.name)
+        wrapper.connect()
+        logger.info("Robot connected: %s", wrapper.name)
         initial_obs = wrapper.get_observation()
         initial_position = {key: value for key, value in initial_obs.items() if key.endswith(".pos")}
         logger.info("Captured initial robot position (%d keys)", len(initial_position))
@@ -356,7 +377,7 @@ def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | N
             logger.info("Teleoperator connected")
         return HardwareContext(wrapper, teleop, initial_position)
     except BaseException:
-        _disconnect_setup_hardware(robot, teleop)
+        _disconnect_setup_hardware(wrapper, teleop)
         raise
 
 
@@ -518,7 +539,7 @@ def build_rollout_context(
         teleop_action_processor, robot_action_processor, robot_observation_processor
     )
     robot_wrapper, teleop = _prepare_rollout_devices(cfg)
-    robot = robot_wrapper.inner
+    robot = robot_wrapper
     dataset: LeRobotDataset | None = None
     hardware: HardwareContext | None = None
 
@@ -746,7 +767,7 @@ def build_remote_rollout_context(
         )
         wrapper, teleop = _prepare_rollout_devices(cfg, require_hold=True)
         hardware = _connect_rollout_hardware(wrapper, teleop)
-        robot = wrapper.inner
+        robot = wrapper
 
         observation_hw: dict[str, type | tuple] = {
             key: value
@@ -826,5 +847,5 @@ def build_remote_rollout_context(
         except Exception:
             logger.exception("Could not close remote client after rollout setup failed")
         if hardware is not None:
-            _disconnect_setup_hardware(hardware.robot_wrapper.inner, hardware.teleop)
+            _disconnect_setup_hardware(hardware.robot_wrapper, hardware.teleop)
         raise

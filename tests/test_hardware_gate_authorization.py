@@ -37,22 +37,53 @@ def test_approved_dispatch_uses_checked_send_action(monkeypatch):
 
 
 def test_identified_entrypoints_use_authorization_gate():
+    """Verify production entrypoints use the unified checked wrapper."""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
 
-    calls = {
-        "src/lerobot/scripts/lerobot_teleoperate.py":
-            "send_action_checked_with_approval(robot, robot_action_to_send)",
-        "src/lerobot/scripts/lerobot_replay.py":
-            "send_action_checked_with_approval(robot, processed_action)",
-        "src/lerobot/teleoperators/keyboard/teleop_keyboard.py":
+    checks = {
+        "src/lerobot/scripts/lerobot_teleoperate.py": [
+            "safe_robot = ThreadSafeRobot(robot)",
+            "robot=safe_robot",
+            "robot.send_action(robot_action_to_send)",
+        ],
+        "src/lerobot/scripts/lerobot_record.py": [
+            "safe_robot = ThreadSafeRobot(robot)",
+            "robot=safe_robot",
+            "robot.send_action(robot_action_to_send)",
+        ],
+        "src/lerobot/scripts/lerobot_replay.py": [
+            "safe_robot = ThreadSafeRobot(robot)",
+            "safe_robot.send_action(processed_action)",
+        ],
+        "src/lerobot/scripts/lerobot_find_joint_limits.py": [
+            "safe_robot = ThreadSafeRobot(robot)",
+            "safe_robot.send_action(action)",
+        ],
+        "src/lerobot/teleoperators/keyboard/teleop_keyboard.py": [
             "send_action_checked_with_approval(robot, action)",
+        ],
+        "src/lerobot/rollout/robot_wrapper.py": [
+            "send_action_checked_with_approval(",
+            "def send_action_checked(self, action):",
+        ],
+        "src/lerobot/rollout/hardware_gate.py": [
+            'environ.get("SO101_HARDWARE_APPROVED") != "1"',
+            "return dispatch(action)",
+        ],
     }
 
-    for filename, expected in calls.items():
-        source = (root / filename).read_text(encoding="utf-8")
-        assert expected in source, f"安全门未接入：{filename}"
+    for filename, expected_items in checks.items():
+        text = (root / filename).read_text(encoding="utf-8")
+
+        for expected in expected_items:
+            assert expected in text, (
+                f"安全链路检查失败：{filename}\n"
+                f"缺少：{expected}"
+            )
+
+    print("PASS: all seven safety source checks")
 
 
 

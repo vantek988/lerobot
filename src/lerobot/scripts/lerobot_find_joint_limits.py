@@ -91,16 +91,24 @@ class FindJointLimitsConfig:
     control_loop_fps: int = 30
 
 
-from lerobot.rollout.hardware_gate import send_action_checked_with_approval
+from lerobot.rollout.robot_wrapper import ThreadSafeRobot
 
 @draccus.wrap()
 def find_joint_and_ee_bounds(cfg: FindJointLimitsConfig) -> None:
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
+    safe_robot = ThreadSafeRobot(robot)
 
     print(f"Connecting to robot: {cfg.robot.type}...")
     teleop.connect()
-    robot.connect()
+    try:
+        safe_robot.connect()
+    except BaseException:
+        try:
+            safe_robot.disconnect()
+        finally:
+            teleop.disconnect()
+        raise
     print("Devices connected.")
 
     # Initialize Kinematics
@@ -109,8 +117,10 @@ def find_joint_and_ee_bounds(cfg: FindJointLimitsConfig) -> None:
     except Exception as e:
         print(f"Error initializing kinematics: {e}")
         print("Ensure URDF path and target frame name are correct.")
-        robot.disconnect()
-        teleop.disconnect()
+        try:
+            safe_robot.disconnect()
+        finally:
+            teleop.disconnect()
         return
 
     # Initialize variables
@@ -134,10 +144,10 @@ def find_joint_and_ee_bounds(cfg: FindJointLimitsConfig) -> None:
 
             # 1. Teleoperation Control Loop
             action = teleop.get_action()
-            send_action_checked_with_approval(robot, action)
+            safe_robot.send_action(action)
 
             # 2. Read Observations
-            observation = robot.get_observation()
+            observation = safe_robot.get_observation()
             motor_names = robot.bus.motors  # type: ignore[attr-defined]  # single-bus robots only
             joint_positions = np.array([observation[f"{key}.pos"] for key in motor_names])
 
@@ -195,8 +205,10 @@ def find_joint_and_ee_bounds(cfg: FindJointLimitsConfig) -> None:
     finally:
         # Safety: Disconnect devices
         print("\nDisconnecting devices...")
-        robot.disconnect()
-        teleop.disconnect()
+        try:
+            safe_robot.disconnect()
+        finally:
+            teleop.disconnect()
 
     # Results Output
     if max_pos is not None:

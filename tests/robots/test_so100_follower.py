@@ -187,3 +187,54 @@ def test_configure_writes_position_pid_coefficients():
     bus_mock.write.assert_any_call("P_Coefficient", "shoulder_pan", 32)
     bus_mock.write.assert_any_call("I_Coefficient", "shoulder_pan", 1)
     bus_mock.write.assert_any_call("D_Coefficient", "shoulder_pan", 16)
+
+
+def test_camera_connect_failure_rolls_back_camera_and_motor_bus(follower):
+    camera = MagicMock(name="PartialCamera")
+    camera.is_connected = False
+    camera.thread = None
+    camera.connect.side_effect = RuntimeError("camera connect failed")
+
+    follower.cameras = {"wrist": camera}
+
+    with pytest.raises(RuntimeError, match="camera connect failed"):
+        follower.connect()
+
+    camera.disconnect.assert_called_once()
+    assert not follower.bus.is_connected
+
+
+def test_camera_disconnect_failure_still_closes_motor_bus(follower):
+    camera = MagicMock(name="ResidualCamera")
+    camera.is_connected = False
+    camera.thread = object()
+    camera.disconnect.side_effect = OSError("camera cleanup failed")
+
+    follower.cameras = {"wrist": camera}
+    follower.bus.connect()
+
+    with pytest.raises(OSError, match="camera cleanup failed"):
+        follower.disconnect()
+
+    camera.disconnect.assert_called_once()
+    assert not follower.bus.is_connected
+
+
+def test_wrapper_cleanup_retries_residual_camera_when_aggregate_disconnected(follower):
+    from lerobot.rollout.context import _disconnect_setup_hardware
+    from lerobot.rollout.robot_wrapper import ThreadSafeRobot
+
+    camera = MagicMock(name="ResidualCamera")
+    camera.is_connected = False
+    camera.thread = object()
+
+    follower.cameras = {"wrist": camera}
+
+    assert not follower.is_connected
+
+    wrapper = ThreadSafeRobot(follower)
+
+    _disconnect_setup_hardware(wrapper, None)
+
+    camera.disconnect.assert_called_once()
+    assert not follower.bus.is_connected

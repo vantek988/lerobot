@@ -253,3 +253,70 @@ def test_dispatch_failure_latch_blocks_hold(
     assert len(robot.sent_actions) == previous_attempts
     assert len(robot.bus.calls) == previous_reads
     assert wrapper._gripper_safety_guard.fault_latched
+
+
+# B291: concrete SO follower model routing tests
+
+def test_b291_so101_model_from_config(normal_feedback):
+    from types import SimpleNamespace
+
+    wrapper, robot = make_wrapper(normal_feedback)
+    robot.robot_type = "so_follower"
+    robot.config = SimpleNamespace(type="so101_follower")
+
+    assert wrapper._robot_model == "so101_follower"
+    assert wrapper._is_so_follower is True
+
+
+def test_b291_so100_model_from_config(normal_feedback):
+    from types import SimpleNamespace
+
+    wrapper, robot = make_wrapper(normal_feedback)
+    robot.robot_type = "so_follower"
+    robot.config = SimpleNamespace(type="so100_follower")
+
+    assert wrapper._robot_model == "so100_follower"
+    assert wrapper._is_so_follower is True
+
+
+def test_b291_unknown_so_follower_rejected_before_dispatch(
+    normal_feedback, monkeypatch
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SO101_HARDWARE_APPROVED", "1")
+
+    wrapper, robot = make_wrapper(normal_feedback)
+    robot.robot_type = "so_follower"
+    robot.config = SimpleNamespace(type="so999_follower")
+
+    with pytest.raises(RuntimeError, match="Checked dispatch does not support"):
+        wrapper.send_action({"joint": 100})
+
+    assert robot.sent_actions == []
+    assert robot.bus.calls == []
+
+
+def test_b291_so101_dispatch_rejected_without_approval(
+    normal_feedback, monkeypatch
+):
+    monkeypatch.delenv("SO101_HARDWARE_APPROVED", raising=False)
+
+    wrapper, robot = make_wrapper(normal_feedback)
+
+    with pytest.raises(RuntimeError, match="hardware dispatch disabled"):
+        wrapper.send_action({"joint": 100})
+
+    assert robot.sent_actions == []
+    assert robot.bus.calls == []
+
+
+def test_b291_non_so_robot_keeps_normal_dispatch(normal_feedback):
+    wrapper, robot = make_wrapper(normal_feedback)
+    robot.robot_type = "test_robot"
+
+    action = {"joint": 100}
+
+    assert wrapper.send_action(action) == action
+    assert robot.sent_actions == [action]
+    assert robot.bus.calls == []
